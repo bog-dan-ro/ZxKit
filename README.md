@@ -39,6 +39,48 @@ and Next images through a shared library API. See [the media tools guide](docs/m
 for build options, format coverage, BASIC conversion and examples. Tools default
 to off when ZxKit is consumed with FetchContent.
 
+## SDL frontend
+
+`zx-ui` starts in a Spectrum-style menu with 48K and 128K ROMs embedded
+using C++26 `#embed`. The frontend requires CMake 3.30+, SDL 3.2+, a compiler
+with C++26 `#embed` support (such as GCC 15+), and `wayland-client` development
+files on Linux.
+
+```sh
+cmake -S . -B build-sdl -DCMAKE_BUILD_TYPE=Release -DZXKIT_BUILD_SDL_FRONTEND=ON
+cmake --build build-sdl --target zx-ui --parallel
+SDL_VIDEO_DRIVER=wayland build-sdl/tools/sdl/zx-ui
+SDL_VIDEO_DRIVER=x11 build-sdl/tools/sdl/zx-ui --backend gl
+```
+
+The default software backend uses shared-memory buffers on Wayland. On the
+[Sun Blade 2500](https://bog-dan.go.ro/sun/index.html), the X11 alternative
+requests a fixed-function OpenGL 1.3 context for the XVR-1200. Running
+`zx-ui --help` shows options for the initial model, audio and a startup file.
+
+- **Keyboard** — F1 or Esc opens the menu. Arrows move or adjust a setting,
+  Enter selects, and Esc goes back. F11 toggles fullscreen.
+- **Gamepad** — Start opens or closes the menu. D-pad or left stick moves and
+  adjusts settings, A selects and B goes back. In emulation, A is fire, B
+  presses Spectrum Enter and X presses Space.
+- **Raw joystick** — First hat or first two axes move. Button 1 is select/fire
+  and button 2 opens the menu or goes back. Buttons 3 and 4 send Spectrum
+  Enter and Space during emulation.
+
+Files can open `.sna`, `.z80`, `.szx`, tapes and `.scr` screens. A ZIP can
+contain one of those formats as its first file. Save Snapshot writes a new
+`.szx` file. The in-app browser and name entry work with a controller.
+Options offers fit, integer scaling and stretch, plus Nearest, Linear,
+Scanlines, Scale2x, HQ2x and xBRZ 2x filters. Borders has the same per-side
+adjustments and presets as Spectacol. Joystick mode offers cursor keys, Kempston
+and both Sinclair ports.
+
+zx-ui remembers the machine selected in the Machine menu, display filter, fill,
+borders, joystick mode, window size and fullscreen state, and last media folder.
+It saves to `settings.conf` in SDL's per-user preferences directory. On Linux
+this is `$XDG_DATA_HOME/zxkit/zx-ui` or `~/.local/share/zxkit/zx-ui`. The
+`--backend`, `--machine` and `--no-audio` flags apply to the current launch.
+
 ## MCP development server
 
 The optional [`zx-mcp` server](tools/mcp/README.md) exposes emulator sessions,
