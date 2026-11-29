@@ -41,6 +41,11 @@ public:
     void configure(uint32_t cpuClockHz, uint32_t sampleRate, uint32_t tstatesPerFrame);
     void reset() noexcept;
 
+    void setNextPcmLevels(bool enabled) noexcept
+    {
+        m_nextPcmLevels = enabled;
+    }
+
     void setAyChipCount(uint8_t count) noexcept;
     uint8_t ayChipCount() const noexcept
     {
@@ -160,6 +165,7 @@ private:
     uint8_t m_ayChipCount = 1;
     uint8_t m_activeAyIndex = 0;
     AyStereoMode m_stereoMode = AyStereoMode::ACB;
+    bool m_nextPcmLevels = false;
 
     Beeper m_beeper;
     Dac m_dac;

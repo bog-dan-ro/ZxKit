@@ -27,6 +27,10 @@
 #include "zxkit/peripherals/next/ZxnDma.h"
 #include "zxkit/video/next/NextVideo.h"
 
+#include <memory>
+#include <span>
+#include <vector>
+
 namespace zxkit {
 
 /// ZX Spectrum Next (TBBlue) Machine Profile
@@ -112,6 +116,20 @@ public:
     void loadState(StateReader &r, MachineContext &ctx, UlaRenderer &ula) override;
 
 private:
+    friend class Emulator;
+    friend class SnapshotFormats;
+
+    static constexpr uint8_t kNexFileHandle = 0xFE;
+    void openNexFile(MachineContext &ctx, std::shared_ptr<const std::vector<uint8_t>> file,
+                     uint32_t position);
+    void closeNexFile(MachineContext &ctx);
+    bool handleNexFileCall(MachineContext &ctx, uint16_t operandAddress);
+    void saveNexFile(StateWriter &writer, bool includeFile) const;
+    void loadNexFile(MachineContext &ctx, StateReader &reader,
+                     std::shared_ptr<const std::vector<uint8_t>> file);
+    void advanceCtc(MachineContext &ctx);
+    void updateCtcDeadline(MachineContext &ctx);
+
     void armMultifaceEntry(MachineContext &ctx);
     void rebuildExtendedMatrix() noexcept;
     void wireMultiface(MachineContext &ctx, UlaRenderer &ula);
@@ -158,10 +176,12 @@ private:
     BankId m_mfRomBank = 0, m_mfRamBank = 0;
     bool m_mfActive = false, m_mfMapped = false, m_mfInvisible = true;
     bool m_mfAwaitingEntry = false;
+    bool m_mfRomAvailable = false;
 
     Copper m_copper;
     ZxnDma m_dma;
     ZxnCtc m_ctc;
+    uint64_t m_ctcCpuCycle = 0;
     NextVideo m_nextVideo;
     BankId m_altRomBank = 0; // two 16KB alt ROMs (enAltZX.rom), writable through NR 0x8C
     BankId m_divRomBank = 0; // DivMMC 8KB ROM (enNxtmmc.rom)
@@ -187,6 +207,9 @@ private:
 
     uint8_t m_spiCs = 0xFF;
     uint8_t m_spiLatch = 0xFF;
+
+    std::shared_ptr<const std::vector<uint8_t>> m_nexFile;
+    uint32_t m_nexFilePosition = 0;
 };
 
 } // namespace zxkit

@@ -24,9 +24,12 @@
 #include "zxkit/peripherals/storage/FatVolume.h"
 #include "zxkit/peripherals/storage/SdCard.h"
 
+#include <algorithm>
 #include <array>
 #include <format>
+#include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace zxkit {
@@ -39,6 +42,11 @@ constexpr auto kDivMmcId = "next_divmmc"sv;
 
 // MMU page values >= 0xE0 are ROM in slots 0/1 and unmapped in slots 2..7
 constexpr uint8_t kFirstNonRamPage = 0xE0;
+
+uint16_t nextRasterLine(uint16_t line, const FrameTimings &timings) noexcept
+{
+    return (line + timings.linesPerFrame - timings.topBorderLines) % timings.linesPerFrame;
+}
 
 } // namespace
 
@@ -54,7 +62,9 @@ std::string_view ZxNextMachine::name() const noexcept
 
 FrameTimings ZxNextMachine::timings() const noexcept
 {
-    return kTimings128k;
+    auto timings = kTimings128k;
+    timings.baseClockHz = 3'500'000;
+    return timings;
 }
 
 ContentionPattern ZxNextMachine::contentionPattern() const noexcept
@@ -85,6 +95,7 @@ void ZxNextMachine::initialize(MachineContext &ctx, UlaRenderer &ula)
     m_mfRamBank = ctx.mmu.registerBank("next_mf_ram", 8 * 1024, true, true);
 
     ctx.cpu.setZ80nEnabled(true);
+    ctx.cpu.setClockEventHook([this, &ctx] { advanceCtc(ctx); });
     ctx.audioMixer.setAyChipCount(3);
     // Keep the classic machine's hot keyboard path unchanged. Next extended
     // keys add their cached matrix only when NR68 bit 4 allows it.
@@ -113,7 +124,6 @@ void ZxNextMachine::initialize(MachineContext &ctx, UlaRenderer &ula)
             ula.setBorderColor(value & 7);
             ctx.audioMixer.writeBeeper(ctx.clock.frameBaseTstates(), value & 0x10, value & 8);
         });
-    registerStandardAyPorts(ctx, true);
 
     wireNextRegs(ctx, ula);
     wirePorts(ctx, ula);
@@ -135,8 +145,12 @@ void ZxNextMachine::loadBootRom(MachineContext &ctx, std::span<const uint8_t> ro
 void ZxNextMachine::setConfigMode(MachineContext &ctx, bool enabled)
 {
     m_configMode = enabled;
-    if (!enabled)
+    if (!enabled) {
         m_bootMenuPending = false;
+        // Both direct ROM loading and TBBlue's configuration-mode writes populate this bank.
+        m_mfRomAvailable = std::ranges::any_of(ctx.mmu.bank(m_mfRomBank).bytes(),
+                                               [](uint8_t byte) { return byte != 0; });
+    }
     for (const auto bank : { m_romBank, m_divRomBank, m_mfRomBank })
         ctx.mmu.bank(bank).setWritable(enabled);
 }
@@ -308,8 +322,10 @@ void ZxNextMachine::wireNextRegs(MachineContext &ctx, UlaRenderer &ula)
     m_nextReg.setReadHandler(0x07, [&ctx](uint8_t, uint8_t val) -> uint8_t {
         return static_cast<uint8_t>(((static_cast<uint8_t>(ctx.clock.speed()) & 0x03) << 4) | (val & 0x03));
     });
-    m_nextReg.setWriteHandler(0x07, [&ctx](uint8_t, uint8_t val) {
+    m_nextReg.setWriteHandler(0x07, [this, &ctx](uint8_t, uint8_t val) {
+        advanceCtc(ctx);
         ctx.clock.setSpeed(static_cast<CpuSpeed>(val & 0x03));
+        updateCtcDeadline(ctx);
     });
 
     // NR 0x08: bit 7 unlocks port 0x7FFD, bit 6 disables the RAM contention
@@ -341,9 +357,13 @@ void ZxNextMachine::wireNextRegs(MachineContext &ctx, UlaRenderer &ula)
         }
     });
 
-    // Raster line
-    m_nextReg.setReadHandler(0x1E, [&ctx](uint8_t, uint8_t) -> uint8_t { return (ctx.clock.rasterPos().line >> 8) & 0x01; });
-    m_nextReg.setReadHandler(0x1F, [&ctx](uint8_t, uint8_t) -> uint8_t { return ctx.clock.rasterPos().line & 0xFF; });
+    // The Next counter starts at the first paper line, while Clock starts at the ULA interrupt.
+    m_nextReg.setReadHandler(0x1E, [&ctx](uint8_t, uint8_t) -> uint8_t {
+        return uint8_t(nextRasterLine(ctx.clock.rasterPos().line, ctx.clock.timings()) >> 8);
+    });
+    m_nextReg.setReadHandler(0x1F, [&ctx](uint8_t, uint8_t) -> uint8_t {
+        return uint8_t(nextRasterLine(ctx.clock.rasterPos().line, ctx.clock.timings()));
+    });
 
     // Layer 2 banks
     m_nextReg.setWriteHandler(0x12, [this, &ctx](uint8_t, uint8_t) { updateLayer2MemoryMapping(ctx); });
@@ -424,11 +444,20 @@ void ZxNextMachine::wireNextRegs(MachineContext &ctx, UlaRenderer &ula)
     });
 
     // Hardware IM2 mode
-    m_nextReg.setWriteHandler(0xC0, [&ctx](uint8_t, uint8_t val) {
+    m_nextReg.setWriteHandler(0xC0, [this, &ctx](uint8_t, uint8_t val) {
+        advanceCtc(ctx);
         ctx.im2.setHardwareIm2Enabled((val & 0x01) != 0);
         ctx.im2.setVectorBase(val & 0xE0);
         if (!(val & 0x08))
             ctx.cpu.configureStacklessRetn(false, ctx.cpu.nmiReturnAddress());
+    });
+    m_nextReg.setReadHandler(0xC5, [this](uint8_t, uint8_t) { return m_ctc.interruptMask(); });
+    m_nextReg.setWriteHandler(0xC5, [this, &ctx](uint8_t, uint8_t val) {
+        advanceCtc(ctx);
+        m_ctc.setInterruptMask(val);
+        for (uint8_t channel = 0; channel < 4; ++channel)
+            if (!(val & (1 << channel)))
+                ctx.im2.clearVector(3 + channel);
     });
     // NMI acknowledge captures PC even in ordinary stack mode. In stackless
     // mode RETN reads these registers instead of the two bytes at SP.
@@ -446,6 +475,39 @@ void ZxNextMachine::wireNextRegs(MachineContext &ctx, UlaRenderer &ula)
 
 void ZxNextMachine::wirePorts(MachineContext &ctx, UlaRenderer &ula)
 {
+    // Next has three PSGs with a shared register/data bus.
+    ctx.ioBus.registerSimpleHandler(
+            "next_psg_select"s, 0xC007, 0xC005,
+            [this, &ctx](uint16_t) {
+                return m_nextReg.peek(0x84) & 1 ? ctx.audioMixer.activeAy().readRegister()
+                                                : uint8_t(0xFF);
+            },
+            [this, &ctx](uint16_t, uint8_t value) {
+                if (!(m_nextReg.peek(0x84) & 1))
+                    return;
+                if ((value & 0x9C) == 0x9C && (m_nextReg.peek(0x08) & 2)) {
+                    const auto id = value & 3;
+                    ctx.audioMixer.setActiveAyChip(id ? 3 - id : 0);
+                } else if ((value & 0xE0) == 0) {
+                    ctx.audioMixer.activeAy().selectRegister(value);
+                }
+            });
+    ctx.ioBus.registerSimpleHandler(
+            "next_psg_data"s, 0xC007, 0x8005,
+            [this, &ctx](uint16_t port) -> uint8_t {
+                if (!(m_nextReg.peek(0x84) & 1))
+                    return 0xFF;
+                const auto &mixer = ctx.audioMixer;
+                const auto &ay = mixer.activeAy();
+                if (!(port & 8))
+                    return ((3 - mixer.activeAyChipIndex()) << 6) | ay.selectedRegister();
+                return m_timing == 3 ? ay.readRegister() : 0xFF;
+            },
+            [this, &ctx](uint16_t, uint8_t value) {
+                if (m_nextReg.peek(0x84) & 1)
+                    ctx.audioMixer.writeAyRegister(ctx.clock.frameBaseTstates(), value);
+            });
+
     // +3 compatibility firmware polls the virtual Centronics BUSY input.
     ctx.ioBus.registerHandler(
             "next_parallel_printer", 0xF002, 0x0000,
@@ -547,11 +609,20 @@ void ZxNextMachine::wirePorts(MachineContext &ctx, UlaRenderer &ula)
     for (uint8_t ch = 0; ch < 4; ++ch) {
         const uint16_t port = static_cast<uint16_t>(0x183B + (ch << 8));
         ctx.ioBus.registerSimpleHandler(
-            std::format("next_ctc_{}", ch),
-            0xFFFF,
-            port,
-            [this, ch](uint16_t) -> uint8_t { return m_ctc.readChannel(ch); },
-            [this, ch](uint16_t, uint8_t val) { m_ctc.writeChannel(ch, val); });
+                std::format("next_ctc_{}", ch), 0xFFFF, port,
+                [this, &ctx, ch](uint16_t) -> uint8_t {
+                    if (!(m_nextReg.peek(0x85) & 8))
+                        return 0xFF;
+                    advanceCtc(ctx);
+                    return m_ctc.readChannel(ch);
+                },
+                [this, &ctx, ch](uint16_t, uint8_t val) {
+                    if (!(m_nextReg.peek(0x85) & 8))
+                        return;
+                    advanceCtc(ctx);
+                    m_ctc.writeChannel(ch, val);
+                    updateCtcDeadline(ctx);
+                });
     }
 
     // DAC aliases and decode precedence follow zxnext.vhd port_dac_A..D.
@@ -702,7 +773,10 @@ bool ZxNextMachine::canRequestNmi(bool multiface) const noexcept
     const auto enable = multiface ? 8 : 0x10;
     if (!(m_nextReg.peek(0x06) & enable) || m_mfActive || m_mfMapped || m_divNmiLatched || m_dma.isActive())
         return false;
-    return multiface ? (m_nextReg.peek(0x83) & 2) && !(m_portE3 & 0x80) : (m_nextReg.peek(0x83) & 1);
+    if (multiface)
+        return m_mfRomAvailable && !m_configMode && (m_nextReg.peek(0x83) & 2)
+                && !(m_portE3 & 0x80);
+    return m_nextReg.peek(0x83) & 1;
 }
 
 bool ZxNextMachine::requestNmi(MachineContext &ctx, bool multiface, bool button)
@@ -1142,6 +1216,7 @@ void ZxNextMachine::handOverState(bool hard)
 
 void ZxNextMachine::reset(MachineContext &ctx, UlaRenderer &ula, ResetKind kind)
 {
+    closeNexFile(ctx);
     m_bootMenuPending = false;
     const bool hard = (kind == ResetKind::Hard);
     if (hard) {
@@ -1177,6 +1252,8 @@ void ZxNextMachine::reset(MachineContext &ctx, UlaRenderer &ula, ResetKind kind)
     m_copper.reset();
     m_dma.reset();
     m_ctc.reset();
+    m_ctcCpuCycle = ctx.clock.totalTstates();
+    updateCtcDeadline(ctx);
     m_nextVideo.reset();
     m_port7ffd = 0;
     m_port1ffd = 0;
@@ -1188,10 +1265,135 @@ void ZxNextMachine::reset(MachineContext &ctx, UlaRenderer &ula, ResetKind kind)
     m_spiCs = 0xFF;
     m_spiLatch = 0xFF;
     ctx.sdCard.setSelected(false);
-    ctx.im2.setHardwareIm2Enabled(false);
+    ctx.im2.reset();
 
     ctx.clock.setSpeed(CpuSpeed::Mhz3_5);
     updateMemoryMap(ctx, ula);
+}
+
+void ZxNextMachine::openNexFile(MachineContext &ctx,
+                                std::shared_ptr<const std::vector<uint8_t>> file, uint32_t position)
+{
+    if (!file || file->empty() || position > file->size()
+        || file->size() > std::numeric_limits<uint32_t>::max() - sizeof(position))
+        throw FormatException("Invalid open NEX file state"sv);
+    m_nexFile = std::move(file);
+    m_nexFilePosition = position;
+    ctx.cpu.setRst8Hook([this, &ctx](uint16_t operandAddress) {
+        return handleNexFileCall(ctx, operandAddress);
+    });
+}
+
+void ZxNextMachine::closeNexFile(MachineContext &ctx)
+{
+    ctx.cpu.setRst8Hook(nullptr);
+    m_nexFile.reset();
+    m_nexFilePosition = 0;
+}
+
+bool ZxNextMachine::handleNexFileCall(MachineContext &ctx, uint16_t operandAddress)
+{
+    auto &regs = ctx.cpu.registers();
+    const auto vectorBank = ctx.mmu.effectiveMapping(0).bankId;
+    if (!m_nexFile || regs.A() != kNexFileHandle || m_configMode
+        || (vectorBank != m_romBank && vectorBank != m_altRomBank))
+        return false;
+
+    const auto size = static_cast<uint32_t>(m_nexFile->size());
+    switch (ctx.mmu.peek(operandAddress)) {
+    case 0x9B: // F_CLOSE
+        m_nexFile.reset();
+        m_nexFilePosition = 0;
+        regs.setA(0);
+        break;
+    case 0x9D: { // F_READ
+        const auto count =
+                static_cast<uint16_t>(std::min<uint32_t>(regs.BC, size - m_nexFilePosition));
+        uint16_t destination = regs.IX;
+        for (uint8_t byte : std::span(*m_nexFile).subspan(m_nexFilePosition, count))
+            ctx.mmu.write(destination++, byte);
+        m_nexFilePosition += count;
+        regs.BC = regs.DE = count;
+        regs.HL = destination;
+        break;
+    }
+    case 0x9E: // F_WRITE
+        regs.BC = 0;
+        regs.setA(8); // esx_eacces
+        regs.setF(regs.F() | Z80Flags::C);
+        return true;
+    case 0x9F: { // F_SEEK
+        const auto distance = (uint32_t(regs.BC) << 16) | regs.DE;
+        switch (uint8_t(regs.IX)) {
+        case 0:
+            m_nexFilePosition = std::min(distance, size);
+            break;
+        case 1:
+            m_nexFilePosition += std::min(distance, size - m_nexFilePosition);
+            break;
+        case 2:
+            m_nexFilePosition -= std::min(distance, m_nexFilePosition);
+            break;
+        default:
+            regs.setA(7); // esx_einval
+            regs.setF(regs.F() | Z80Flags::C);
+            return true;
+        }
+        [[fallthrough]];
+    }
+    case 0xA0: // F_FGETPOS
+        regs.BC = static_cast<uint16_t>(m_nexFilePosition >> 16);
+        regs.DE = static_cast<uint16_t>(m_nexFilePosition);
+        break;
+    default:
+        return false;
+    }
+    regs.setF(regs.F() & ~Z80Flags::C);
+    return true;
+}
+
+void ZxNextMachine::saveNexFile(StateWriter &writer, bool includeFile) const
+{
+    writer.write(m_nexFilePosition);
+    if (includeFile)
+        writer.writeBytes(*m_nexFile);
+}
+
+void ZxNextMachine::loadNexFile(MachineContext &ctx, StateReader &reader,
+                                std::shared_ptr<const std::vector<uint8_t>> file)
+{
+    const auto position = reader.read<uint32_t>();
+    if (!file) {
+        const auto data = reader.readSpan(reader.remaining());
+        file = std::make_shared<const std::vector<uint8_t>>(data.begin(), data.end());
+    } else if (!reader.eof()) {
+        throw FormatException("Trailing NEX rewind state data"sv);
+    }
+    openNexFile(ctx, std::move(file), position);
+}
+
+void ZxNextMachine::advanceCtc(MachineContext &ctx)
+{
+    const auto cpuCycle = ctx.clock.totalTstates();
+    const auto elapsed = cpuCycle - m_ctcCpuCycle;
+    m_ctcCpuCycle = cpuCycle;
+    if (elapsed) {
+        const auto masterCycles = elapsed * (8 / ctx.clock.speedMultiplier());
+        if (m_ctc.tickTstates(masterCycles, ctx.im2) && !ctx.im2.isHardwareIm2Enabled())
+            ctx.cpu.requestInterrupt(0xFF);
+    }
+    updateCtcDeadline(ctx);
+}
+
+void ZxNextMachine::updateCtcDeadline(MachineContext &ctx)
+{
+    const auto clocks = m_ctc.clocksUntilExpiry();
+    if (!clocks) {
+        ctx.cpu.setClockEventDeadline();
+        return;
+    }
+    const auto clocksPerCycle = 8 / ctx.clock.speedMultiplier();
+    ctx.cpu.setClockEventDeadline(m_ctcCpuCycle + (clocks + clocksPerCycle - 1) / clocksPerCycle);
 }
 
 void ZxNextMachine::raiseInterrupt(MachineContext &ctx, uint8_t im2Vector)
@@ -1215,29 +1417,28 @@ void ZxNextMachine::onScanlineStart(uint16_t line, MachineContext &ctx)
     if (m_dma.isActive())
         m_dma.tick(ctx.clock.frameBaseTstates(), ctx.mmu, ctx.ioBus);
 
+    // Copper also runs on scanlines outside the rendered frame.
+    const auto rasterLine = nextRasterLine(line, ctx.clock.timings());
+    if (rasterLine == 0)
+        m_copper.onVBlank();
+    m_copper.tickScanline(rasterLine, m_nextReg);
+
     const uint8_t nr22 = m_nextReg.peek(0x22);
     if (!(nr22 & 0x02))
         return;
-    // Line N fires as the raster reaches ULA pixel line N (0 = first paper line)
-    const auto &timings = ctx.clock.timings();
     const uint16_t target = static_cast<uint16_t>(((nr22 & 0x01) << 8) | m_nextReg.peek(0x23));
-    if (line == (timings.topBorderLines + target) % timings.linesPerFrame)
+    if (rasterLine == target)
         raiseInterrupt(ctx, 0);
 }
 
 void ZxNextMachine::renderScanline(uint32_t y, const MachineContext &ctx, const UlaRenderer &ula, VideoFrame &frame)
 {
-    // Full-border output moves the paper in the frame, not in Copper coordinates.
-    const int32_t copperLine = int32_t(y) - ula.borderMargins().top + 32;
-    if (copperLine >= 0 && copperLine < 256)
-        m_copper.tickScanline(uint16_t(copperLine), m_nextReg);
     m_nextVideo.renderScanline(y, ctx.mmu, m_ramBank, ula, m_nextReg, (m_port7ffd & 0x08) != 0, frame);
 }
 
 void ZxNextMachine::onFrameEnd(MachineContext &ctx, UlaRenderer &ula)
 {
     m_dma.onFrameEnd(ctx.clock.timings().tstatesPerFrame());
-    m_copper.onVBlank();
     ula.advanceFlashCounter();
 }
 
@@ -1345,6 +1546,7 @@ void ZxNextMachine::saveState(StateWriter &w) const
 void ZxNextMachine::loadState(StateReader &r, MachineContext &ctx, UlaRenderer &ula)
 {
     m_nextReg.loadState(r);
+    ctx.audioMixer.setAyChipCount(3);
     m_copper.loadState(r);
     m_dma.loadState(r);
     m_ctc.loadState(r);
@@ -1378,6 +1580,8 @@ void ZxNextMachine::loadState(StateReader &r, MachineContext &ctx, UlaRenderer &
 
     ctx.clock.setSpeed(static_cast<CpuSpeed>(m_nextReg.peek(0x07) & 0x03));
     ctx.im2.setHardwareIm2Enabled((m_nextReg.peek(0xC0) & 0x01) != 0);
+    m_ctcCpuCycle = ctx.clock.totalTstates();
+    updateCtcDeadline(ctx);
     ctx.sdCard.setSelected(isSdCardSelected());
     updateMemoryMap(ctx, ula);
 }

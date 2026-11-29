@@ -436,8 +436,10 @@ private:
     void updateDebuggerHook() noexcept;
     VideoFramePtr acquireFrame();
     BorderMargins effectiveBorderMargins() const noexcept;
-    std::vector<uint8_t> serializeState(std::vector<uint8_t> buffer = {}) const;
-    void deserializeState(std::span<const uint8_t> bytes);
+    std::vector<uint8_t> serializeState(std::vector<uint8_t> buffer = {},
+                                        bool includeNexFile = true);
+    void deserializeState(std::span<const uint8_t> bytes,
+                          std::shared_ptr<const std::vector<uint8_t>> nexFile = {});
 
     EmulatorConfig m_config;
 

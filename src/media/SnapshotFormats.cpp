@@ -28,6 +28,7 @@
 #include <array>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <string_view>
 
 namespace zxkit {
@@ -779,10 +780,6 @@ void SnapshotFormats::loadNex(std::span<const uint8_t> data, SnapshotMachineStat
     const uint16_t sp = readLe16(data, 12);
     const uint16_t pc = readLe16(data, 14);
 
-    state.ula.setBorderColor(borderColor & 0x07);
-    state.ctx.cpu.registers().SP = sp;
-    state.ctx.cpu.registers().PC = pc;
-
     std::size_t pos = 512;
     // Skip optional 512-byte palette if present (bit 7 of loadingScreenFlags == 0 when screen present)
     if (loadingScreenFlags != 0) {
@@ -797,10 +794,37 @@ void SnapshotFormats::loadNex(std::span<const uint8_t> data, SnapshotMachineStat
 
     if (pos > data.size()) throw FormatException("Truncated NEX loading screen");
     auto &next = static_cast<ZxNextMachine &>(state.machine);
-    if (data[139] >= 112) throw FormatException("Invalid NEX entry bank");
-    next.nextReg().write(0x52, 10); next.nextReg().write(0x53, 11);
-    next.nextReg().write(0x54, 4); next.nextReg().write(0x55, 5);
-    next.nextReg().write(0x56, data[139] * 2); next.nextReg().write(0x57, data[139] * 2 + 1);
+    const uint8_t entryBank = data[139];
+    if (entryBank >= 112)
+        throw FormatException("Invalid NEX entry bank"sv);
+    const auto bankMap = data.subspan(18, 112);
+    const auto bankCount =
+            std::ranges::count_if(bankMap, [](uint8_t present) { return present != 0; });
+    const auto endOfBanks = pos + bankCount * 16384;
+    if (endOfBanks > data.size())
+        throw FormatException("Truncated NEX RAM bank data"sv);
+
+    const uint16_t handleAddress = readLe16(data, 140);
+    if (handleAddress)
+        next.openNexFile(state.ctx,
+                         std::make_shared<const std::vector<uint8_t>>(data.begin(), data.end()),
+                         static_cast<uint32_t>(endOfBanks));
+    else
+        next.closeNexFile(state.ctx);
+
+    state.ula.setBorderColor(borderColor & 0x07);
+    auto &nextReg = next.nextReg();
+    if (data[134] == 0) {
+        // Match NextZXOS's RST 0 paging and .nexload's peripheral setup.
+        nextReg.write(0xB8, nextReg.peek(0xB8) & 0xFE);
+        nextReg.write(0x08, (nextReg.peek(0x08) & 0x10) | 0xCE);
+    }
+    nextReg.write(0x52, 10);
+    nextReg.write(0x53, 11);
+    nextReg.write(0x54, 4);
+    nextReg.write(0x55, 5);
+    nextReg.write(0x56, entryBank * 2);
+    nextReg.write(0x57, entryBank * 2 + 1);
 
     // NEX bank order: 5, 2, 0, 1, 3, 4, 6, 7, 8..111
     static constexpr std::array<uint8_t, 8> kFirstEightOrder = {5, 2, 0, 1, 3, 4, 6, 7};
@@ -808,15 +832,24 @@ void SnapshotFormats::loadNex(std::span<const uint8_t> data, SnapshotMachineStat
 
     for (std::size_t i = 0; i < 112; ++i) {
         const uint8_t bank16k = (i < 8) ? kFirstEightOrder[i] : static_cast<uint8_t>(i);
-        if (data[18 + bank16k] != 0) {
-            if (pos + 16384 > data.size())
-                throw FormatException("Truncated NEX RAM bank data");
+        if (bankMap[bank16k] != 0) {
             if (bank16k < ram.count16kPages()) {
                 ram.loadData(static_cast<std::size_t>(bank16k) * 16384, data.subspan(pos, 16384));
             }
             pos += 16384;
         }
     }
+
+    auto &regs = state.ctx.cpu.registers();
+    regs.PC = regs.HL = regs.WZ = pc;
+    regs.SP = sp;
+    regs.AF = Z80Flags::Z | Z80Flags::PV; // XOR A in the .nexload handoff.
+    regs.IFF1 = regs.IFF2 = 0;
+    regs.BC = 0;
+    if (handleAddress >= 0x4000)
+        state.ctx.mmu.write(handleAddress, ZxNextMachine::kNexFileHandle);
+    else if (handleAddress)
+        regs.BC = ZxNextMachine::kNexFileHandle;
 }
 
 std::vector<uint8_t> SnapshotFormats::decompressZ80Block(std::span<const uint8_t> src, std::size_t expectedSize, bool hasEndMarker)

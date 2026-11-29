@@ -73,8 +73,9 @@ Consumers can use it when opening menus to disable unavailable actions.
 button enables, device availability and NMI ownership apply. Software NR02
 requests expose their cause flags. The Multiface loads optional `enNextMf.rom`
 from the Next SD image, maps its ROM/RAM on the 0066 fetch, handles its configured
-paging ports and releases on RETN. Its entry watcher exists only while NMI is
-pending, so it adds no instruction hook to normal execution.
+paging ports and releases on RETN. The Multiface button requires a ROM supplied
+by the SD image, firmware boot or a ROM override. Its entry watcher exists only
+while NMI is pending, so it adds no instruction hook to normal execution.
 
 NR C0 bit 3 enables stackless NMI. NMI acknowledge captures the return PC in
 NR C2/C3; stackless entry preserves the two stack bytes, and RETN returns through
@@ -88,6 +89,18 @@ register enables, Soundrive mode-2 precedence at FB, and F1/F9 precedence over
 AY aliases. SpecDrum DF drives A+D. NextREG 2C/2D/2E write B/A+D/C; reads are
 silent Pi I2S input (UART bridging does not emulate Pi I2S). Samples enter the
 existing stereo mixer at their emulated event times.
+
+## TurboSound
+
+Next programs can select all three PSGs through the Next's FFFD/BFFD port
+aliases. The PSGs run from the 1.75 MHz clock. The mixer uses the Next's PCM
+levels for the PSGs and beeper.
+
+## CTC timer interrupts
+
+The CTC timers run from the 28 MHz master clock at all CPU speeds. They
+deliver interrupts at CPU instruction boundaries and retain their phase in
+saved state.
 
 ## Verification
 

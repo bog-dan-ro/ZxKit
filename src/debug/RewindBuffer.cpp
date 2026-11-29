@@ -50,14 +50,17 @@ void RewindBuffer::clear() noexcept
 void RewindBuffer::evict()
 {
     while (!m_frames.empty() && (m_frames.size() > m_maxFrames || m_totalBytes > m_maxBytes)) {
-        auto &discarded = m_frames.front();
+        auto &discarded = m_frames.front().state;
         m_totalBytes -= discarded.size();
         if (m_maxFrames && discarded.capacity() <= m_maxBytes
             && discarded.capacity() > m_spareBuffer.capacity()) {
             m_spareBuffer = std::move(discarded);
             m_spareBuffer.clear();
         }
+        const auto nexFile = std::move(m_frames.front().nexFile);
         m_frames.pop_front();
+        if (nexFile && !containsNexFile(nexFile))
+            m_totalBytes -= nexFile->size();
     }
 }
 
@@ -68,24 +71,46 @@ std::vector<uint8_t> RewindBuffer::takeSpareBuffer() noexcept
 
 void RewindBuffer::pushSnapshot(std::vector<uint8_t> stateBytes)
 {
-    if (m_maxFrames == 0 || stateBytes.size() > m_maxBytes)
+    pushSnapshot(Snapshot{ std::move(stateBytes), {} });
+}
+
+bool RewindBuffer::containsNexFile(
+        const std::shared_ptr<const std::vector<uint8_t>> &file) const noexcept
+{
+    return std::ranges::any_of(
+            m_frames, [&file](const Snapshot &snapshot) { return snapshot.nexFile == file; });
+}
+
+void RewindBuffer::pushSnapshot(Snapshot snapshot)
+{
+    const auto stateSize = snapshot.state.size();
+    const auto &file = snapshot.nexFile;
+    if (!m_maxFrames || stateSize > m_maxBytes || (file && file->size() > m_maxBytes - stateSize))
         return;
-    m_totalBytes += stateBytes.size();
-    m_frames.push_back(std::move(stateBytes));
+    const auto sharedSize = file && !containsNexFile(file) ? file->size() : 0;
+    m_frames.push_back(std::move(snapshot));
+    m_totalBytes += stateSize + sharedSize;
     evict();
 }
 
 std::vector<uint8_t> RewindBuffer::popStepsBack(std::size_t steps)
 {
+    return popSnapshot(steps).state;
+}
+
+RewindBuffer::Snapshot RewindBuffer::popSnapshot(std::size_t steps)
+{
     if (m_frames.empty())
         throw DebuggerException("Rewind buffer is empty");
 
-    std::vector<uint8_t> chosen;
+    Snapshot chosen;
     const std::size_t count = std::min(steps, m_frames.size());
     for (std::size_t i = 0; i < count; ++i) {
         chosen = std::move(m_frames.back());
         m_frames.pop_back();
-        m_totalBytes -= chosen.size();
+        m_totalBytes -= chosen.state.size();
+        if (chosen.nexFile && !containsNexFile(chosen.nexFile))
+            m_totalBytes -= chosen.nexFile->size();
     }
     return chosen;
 }

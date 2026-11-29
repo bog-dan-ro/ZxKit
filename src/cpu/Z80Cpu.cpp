@@ -757,6 +757,8 @@ uint32_t Z80Cpu::executeInstructions(uint32_t targetFrameTstates)
     const uint64_t startTs = memory.clock.totalTstates();
 
 nextInstruction:
+    if (memory.clock.totalTstates() >= m_clockEventDeadline && m_clockEventHook) [[unlikely]]
+        m_clockEventHook();
     if constexpr (RunLoop) {
         if (memory.clock.frameBaseTstates() >= targetFrameTstates || m_trapped)
             return static_cast<uint32_t>(memory.clock.totalTstates() - startTs);
@@ -1057,12 +1059,16 @@ nextInstruction:
     Q = F; \
 }
 
-#define RST(value) \
-{ \
-    PUSH16(PCL, PCH); \
-    PC = (value); \
-    z80.memptr.w = PC; \
-}
+#define RST(value)                                             \
+    {                                                          \
+        if ((value) == 0x08 && m_rst8Hook && m_rst8Hook(PC)) { \
+            contend_read(PC++, 3);                             \
+        } else {                                               \
+            PUSH16(PCL, PCH);                                  \
+            PC = (value);                                      \
+        }                                                      \
+        z80.memptr.w = PC;                                     \
+    }
 
 #define SBC(value) \
 { \

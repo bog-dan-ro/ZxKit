@@ -28,6 +28,7 @@
 #include <bitset>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +62,7 @@ public:
     using M1ByteHookFn = std::function<void(uint16_t pc, uint8_t opcode)>;
     using RfshHookFn = std::function<void(uint8_t r7Bit)>;
     using RetnHookFn = std::function<void(bool isReti)>;
+    using Rst8HookFn = std::function<bool(uint16_t operandAddress)>;
     using TapeTrapFn = std::function<bool(uint16_t pc, bool isLoad)>;
     using DebuggerHookFn = std::function<bool(uint16_t pc)>;
 
@@ -209,6 +211,22 @@ public:
         setHookFlag(HookFlags::TapeTrap, static_cast<bool>(m_tapeTrapHook));
     }
 
+    /// If the hook handles RST 08, execution resumes after its inline operand.
+    void setRst8Hook(Rst8HookFn fn)
+    {
+        m_rst8Hook = std::move(fn);
+    }
+
+    /// Run a peripheral event at the first instruction boundary at or after the deadline.
+    void setClockEventHook(std::function<void()> fn)
+    {
+        m_clockEventHook = std::move(fn);
+    }
+    void setClockEventDeadline(uint64_t cycle = std::numeric_limits<uint64_t>::max()) noexcept
+    {
+        m_clockEventDeadline = cycle;
+    }
+
     /// Called after an accepted interrupt (false IRQ, true NMI); never on rejected requests.
     void setInterruptObserver(std::function<void(bool)> observer)
     {
@@ -228,6 +246,9 @@ public:
         m_postM1Hooks.clear();
         m_rfshHook = nullptr;
         m_retnHooks.clear();
+        m_rst8Hook = nullptr;
+        m_clockEventHook = nullptr;
+        setClockEventDeadline();
         setHookFlag(HookFlags::PreM1 | HookFlags::PostM1 | HookFlags::RfshEdge | HookFlags::Retn,
                     false);
     }
@@ -352,6 +373,9 @@ private:
     std::vector<OwnedHook<M1ByteHookFn>> m_postM1Hooks;
     RfshHookFn m_rfshHook;
     std::vector<OwnedHook<RetnHookFn>> m_retnHooks;
+    Rst8HookFn m_rst8Hook;
+    std::function<void()> m_clockEventHook;
+    uint64_t m_clockEventDeadline = std::numeric_limits<uint64_t>::max();
     TapeTrapFn m_tapeTrapHook;
     DebuggerHookFn m_debuggerHook;
     std::function<void(bool)> m_interruptObserver;

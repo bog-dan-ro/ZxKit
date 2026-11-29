@@ -21,6 +21,15 @@
 
 
 namespace zxkit {
+namespace {
+
+// The Next sums in a 13-bit PCM domain. Use four host PCM counts per
+// mixer count, with 512/128 for EAR/MIC and 255 for a full-scale PSG voice.
+constexpr int32_t kNextBeeperDivisor = Beeper::kEarVolume / (512 * 4);
+constexpr int32_t kNextAyPeak = 255 * 4;
+constexpr int32_t kAyPeak = Ay8912::kVolumeLevels.back();
+
+} // namespace
 
 AudioMixer::AudioMixer()
 {
@@ -107,13 +116,21 @@ std::span<const int16_t> AudioMixer::endFrame(uint32_t frameTstates) noexcept
     }
     const bool bypass = m_speaker.bypassed();
     for (std::size_t s = 0; s < count; ++s) {
-        const int32_t ayLeft = m_ayChipCount ? m_ayInterleaved[s * 2] : 0;
-        const int32_t ayRight = m_ayChipCount ? m_ayInterleaved[s * 2 + 1] : 0;
+        int32_t ayLeft = m_ayChipCount ? m_ayInterleaved[s * 2] : 0;
+        int32_t ayRight = m_ayChipCount ? m_ayInterleaved[s * 2 + 1] : 0;
+        int32_t beeper = m_beeperAccum[s];
+        if (m_nextPcmLevels) {
+            ayLeft = ayLeft * kNextAyPeak / kAyPeak;
+            ayRight = ayRight * kNextAyPeak / kAyPeak;
+            beeper /= kNextBeeperDivisor;
+        }
         if (bypass) {
-            m_outputPcm[s * 2] = static_cast<int16_t>(std::clamp(m_leftAccum[s] + m_beeperAccum[s] + ayLeft, -32768, 32767));
-            m_outputPcm[s * 2 + 1] = static_cast<int16_t>(std::clamp(m_rightAccum[s] + m_beeperAccum[s] + ayRight, -32768, 32767));
+            m_outputPcm[s * 2] = static_cast<int16_t>(
+                    std::clamp(m_leftAccum[s] + beeper + ayLeft, -32768, 32767));
+            m_outputPcm[s * 2 + 1] = static_cast<int16_t>(
+                    std::clamp(m_rightAccum[s] + beeper + ayRight, -32768, 32767));
         } else {
-            const auto filtered = m_speaker.process(m_beeperAccum[s], ayLeft, ayRight);
+            const auto filtered = m_speaker.process(beeper, ayLeft, ayRight);
             const double left = std::clamp(m_leftAccum[s] + filtered.left, -32768., 32767.);
             const double right = std::clamp(m_rightAccum[s] + filtered.right, -32768., 32767.);
             m_outputPcm[s * 2] = static_cast<int16_t>(left + (left >= 0 ? .5 : -.5));

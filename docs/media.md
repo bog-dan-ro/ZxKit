@@ -19,6 +19,12 @@ TZX export remaps relative control targets if conversion inserts extra level blo
 step and 64 MiB output limits rather than truncating an unrepresentable tape. Original unsupported TZX
 signal blocks cannot be reconstructed after parsing; an unsupported block remains a descriptive placeholder.
 
+A directly loaded NEX can request a read-only handle to its own file. The initial file position is
+immediately after the last RAM bank, where appended data starts. The program receives the handle in
+BC or at the address in the header and can use the esxDOS read, seek, get-position and close calls.
+Rewind frames share the immutable file bytes and carry their own file positions.
+Programs launched by NextZXOS on the SD card use its own filesystem and file handles.
+
 ## Joystick preferences
 
 `SnapshotFormats::joystickInfo()` reports whether a Z80/SZX file declares host input preferences and,
@@ -38,12 +44,12 @@ Standard SZX 1.5 has no machine ID or device chunks for the Spectrum Next. ZxKit
 following the classic 128K base/preview chunks. A ZxKit reader recognizes it before choosing the machine;
 other readers can ignore it, but the classic fallback is **not a playable full Next snapshot**.
 
-The block body is little-endian: `uint32 schema` (currently 1), `uint16 scanline`, two byte booleans
+The little-endian block body begins with `uint32 schema`, `uint16 scanline`, two byte booleans
 (frame started / line started), `uint32 peripheral count`, that many length-prefixed UTF-8 peripheral IDs
 (`uint32 byte length`), then a zlib stream containing ZxKit's native state. This includes all Next RAM,
-MMU, CPU/clock, video/palettes/sprites, sound and built-in device state. The native schema is versioned;
-it must change when the native serialized layout changes. It is intended for ZxKit consumers with the
-same attached peripheral configuration, not as a portable Next interchange standard.
+MMU, CPU/clock, video/palettes/sprites, sound and built-in device state. Schema 2 can include printer
+state, and schema 3 includes the bytes and cursor of an open, directly loaded NEX. Restoring this
+state requires ZxKit and the same attached peripheral configuration.
 
 External SD/disk contents and inserted tape media are not embedded or rolled back by a snapshot. Preserve
 the associated media. Compressed native state is bounded to 32 MiB; malformed memory mappings and CPU speeds

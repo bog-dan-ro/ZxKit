@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <vector>
 
 namespace zxkit {
@@ -63,12 +64,23 @@ public:
     std::vector<uint8_t> popStepsBack(std::size_t steps = 1);
 
 private:
+    friend class Emulator;
+
+    struct Snapshot
+    {
+        std::vector<uint8_t> state;
+        std::shared_ptr<const std::vector<uint8_t>> nexFile;
+    };
+
+    bool containsNexFile(const std::shared_ptr<const std::vector<uint8_t>> &file) const noexcept;
+    void pushSnapshot(Snapshot snapshot);
+    Snapshot popSnapshot(std::size_t steps);
     void evict();
 
     std::size_t m_maxFrames = 300;
     std::size_t m_maxBytes = 128 * 1024 * 1024;
     std::size_t m_totalBytes = 0;
-    std::deque<std::vector<uint8_t>> m_frames;
+    std::deque<Snapshot> m_frames;
     std::vector<uint8_t> m_spareBuffer;
 };
 

@@ -43,6 +43,8 @@ void Copper::setControlHi(uint8_t val) noexcept
 {
     m_writeAddr = static_cast<uint16_t>(((val & 0x07) << 8) | (m_writeAddr & 0x00FF));
     const uint8_t newMode = (val >> 6) & 0x03;
+    if (newMode == m_mode)
+        return;
     m_mode = newMode;
     if (newMode == 0) {
         m_halted = true;
@@ -80,9 +82,9 @@ void Copper::tickScanline(uint16_t vc, NextReg &nextReg)
         }
 
         if (hi & 0x80) {
-            // WAIT instruction: bit 15 = 1, bits 14:9 = hpos (0..55), bits 8:0 = vpos (0..311)
+            // WAIT matches the vertical counter. This scanline model ignores the horizontal field.
             const uint16_t waitVc = static_cast<uint16_t>(((hi & 0x01) << 8) | lo);
-            if (vc < waitVc)
+            if (vc != waitVc)
                 return; // Still waiting for target scanline
             m_pc = (m_pc + 1) & 0x03FF;
         } else {

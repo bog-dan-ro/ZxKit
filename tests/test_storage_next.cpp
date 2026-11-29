@@ -763,6 +763,14 @@ void testZxNextDmaJoystickAndInterrupts()
     CHECK(interruptsPerFrame(0x02) == 2); // line + ULA
     CHECK(interruptsPerFrame(0x04) == 0); // none
     CHECK(interruptsPerFrame(0x00) == 1); // ULA only
+
+    auto &clock = emulator.clock();
+    const auto &timings = clock.timings();
+    auto &nr = static_cast<ZxNextMachine &>(emulator.machine()).nextReg();
+    clock.setFrameTstates((timings.topBorderLines - 1) * timings.tstatesPerLine);
+    CHECK((nr.read(0x1E) << 8 | nr.read(0x1F)) == timings.linesPerFrame - 1);
+    clock.setFrameTstates(timings.topBorderLines * timings.tstatesPerLine);
+    CHECK(nr.read(0x1E) == 0 && nr.read(0x1F) == 0);
 }
 
 void testSnapshotExports()
@@ -837,7 +845,92 @@ void testSnapshotExports()
     target.ioBus().writeNextRegOpcode(0x15, 0xFF);
     target.loadSnapshot(bytes, ".nex");
     CHECK(static_cast<ZxNextMachine &>(target.machine()).nextReg().peek(0x15) == 0);
+    CHECK(!(static_cast<ZxNextMachine &>(target.machine()).nextReg().peek(0xB8) & 1));
+    auto preserve = bytes;
+    preserve[134] = 1;
+    target.ioBus().writeNextRegOpcode(0xB8, 0x83);
+    target.loadSnapshot(preserve, ".nex"sv);
+    CHECK(static_cast<ZxNextMachine &>(target.machine()).nextReg().peek(0xB8) == 0x83);
     std::println("  Snapshot exports: headers, every RAM bank, paging, CPU and frame position: OK");
+}
+
+void testNexFileHandle()
+{
+    constexpr uint32_t payload = 512 + 6912 + 16384;
+    std::vector<uint8_t> nex(payload + 3);
+    std::memcpy(nex.data(), "NextV1.2", 8);
+    nex[9] = 1;
+    nex[10] = 0x02; // A ULA loading screen precedes the RAM bank.
+    nex[13] = 0xB0; // SP = $B000
+    nex[15] = 0xC0; // PC = $C000
+    nex[18 + 7] = 1;
+    nex[139] = 7;
+    nex[140] = 1; // Pass the handle in BC.
+    nex[payload] = 0x12;
+    nex[payload + 1] = 0x34;
+    nex[payload + 2] = 0x56;
+
+    Emulator emulator;
+    emulator.loadMedia({ nex, ".nex"s });
+    const auto handle = emulator.registers().C();
+    CHECK(handle != 0 && emulator.registers().B() == 0);
+    const auto call = [handle](Emulator &machine, uint8_t function, uint16_t bc, uint16_t de,
+                               uint16_t ix) {
+        machine.writeMemory(0xC000, { 0xCF, function }); // RST 08 + esxDOS call number
+        auto &regs = machine.cpu().registers();
+        regs.halted = false;
+        regs.PC = 0xC000;
+        regs.setA(handle);
+        regs.setF(Z80Flags::Z | Z80Flags::C);
+        regs.BC = bc;
+        regs.DE = de;
+        regs.IX = ix;
+        machine.cpu().stepInstruction();
+        return regs;
+    };
+    auto regs = call(emulator, 0xA0, 0, 0, 0);
+    CHECK(regs.PC == 0xC002 && regs.SP == 0xB000);
+    CHECK(regs.F() == Z80Flags::Z && regs.BC == 0 && regs.DE == payload);
+    regs = call(emulator, 0x9D, 1, 0, 0x8000);
+    CHECK(regs.BC == 1 && regs.DE == 1 && regs.HL == 0x8001);
+    CHECK(emulator.mmu().peek(0x8000) == 0x12);
+
+    const auto state = emulator.saveSnapshot();
+    Emulator restored;
+    restored.loadSnapshot(state, ".szx"sv);
+    regs = call(restored, 0x9D, 3, 0, 0x8001);
+    CHECK(regs.F() == Z80Flags::Z && regs.BC == 2 && regs.DE == 2 && regs.HL == 0x8003);
+    CHECK(restored.mmu().peek(0x8001) == 0x34 && restored.mmu().peek(0x8002) == 0x56);
+    regs = call(restored, 0x9F, 0, 1, 2);
+    CHECK(regs.F() == Z80Flags::Z && regs.BC == 0 && regs.DE == payload + 2);
+    regs = call(restored, 0x9E, 1, 0, 0x8000);
+    CHECK(regs.F() & Z80Flags::C);
+    regs = call(restored, 0x9B, 0, 0, 0);
+    CHECK(regs.A() == 0 && !(regs.F() & Z80Flags::C));
+    regs = call(restored, 0xA0, 0, 0, 0);
+    CHECK(regs.PC == 0x0008); // The next RST is handled by the guest again.
+
+    emulator.writeMemory(0xC002, { 0x76 }); // HALT between file operations.
+    emulator.setRewindEnabled(true);
+    CHECK(emulator.runFrame() == RunStatus::FrameDone);
+    auto &rewind = emulator.debugger().rewindBuffer();
+    rewind.setMemoryBudget(2 * rewind.memoryUsed() - nex.size() / 2);
+    CHECK(emulator.runFrame() == RunStatus::FrameDone);
+    CHECK(rewind.size() == 2); // Both frames share the file within this budget.
+    regs = call(emulator, 0x9B, 0, 0, 0);
+    CHECK(!(regs.F() & Z80Flags::C));
+    CHECK(emulator.runFrame() == RunStatus::FrameDone);
+    emulator.rewind(2);
+    regs = call(emulator, 0x9D, 2, 0, 0x8001);
+    CHECK(regs.BC == 2 && emulator.mmu().peek(0x8001) == 0x34);
+
+    nex[140] = 0xFF;
+    nex[141] = 0xFF; // Store the handle in the mapped entry bank instead.
+    emulator.loadSnapshot(nex, ".nex"sv);
+    CHECK(emulator.registers().BC == 0 && emulator.mmu().peek(0xFFFF) == handle);
+    emulator.ioBus().writeNextRegOpcode(0x50, 0x00);
+    regs = call(emulator, 0xA0, 0, 0, 0);
+    CHECK(regs.PC == 0x0008); // An application with RAM at $0008 owns the vector.
 }
 
 void testZ80SnapshotFrameCounters()
@@ -966,6 +1059,7 @@ void testSnapshotJoystickMetadata()
 int main()
 {
     testSnapshotExports();
+    testNexFileHandle();
     testZ80SnapshotFrameCounters();
     testSnapshotJoystickMetadata();
     testSdCard();

@@ -221,13 +221,16 @@ void hiddenCopper()
         Emulator e({.machineId = "next", .fullBorder = fullBorder});
         auto &next = dynamic_cast<ZxNextMachine &>(e.machine());
         auto &copper = next.copper();
-        for (uint8_t byte : {0x80, 20, 0x4A, 0xE3, 0xFF, 0xFF})
+        for (uint8_t byte : { 0x81, 44, 0x4A, 0xA5, 0xFF, 0xFF }) // WAIT 300
             copper.writeData8(byte);
         copper.setControlHi(0x40);
-        // End before the first paper row: this WAIT/MOVE happens in the hidden top border.
-        for (unsigned n = 0; n < 53; ++n)
+        const auto &timings = e.clock().timings();
+        const auto line = timings.topBorderLines + 300 - timings.linesPerFrame;
+        for (int n = 0; n < line; ++n)
             e.runScanline();
-        assert(next.nextReg().peek(0x4A) == 0xE3);
+        assert(next.nextReg().peek(0x4A) != 0xA5);
+        e.runScanline();
+        assert(next.nextReg().peek(0x4A) == 0xA5);
     }
 }
 

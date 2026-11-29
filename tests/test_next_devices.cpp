@@ -15,9 +15,12 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <iostream>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <zxkit/peripherals/next/NextRtc.h>
 #include <zxkit/peripherals/next/NextUart.h>
@@ -206,11 +209,24 @@ void rtcTests()
 
 void nmiAvailabilityTests()
 {
-    Emulator em;
+    using namespace std::literals;
+    Emulator missing;
+    assert(!missing.canTriggerNextNmi(true));
+    assert(!missing.canTriggerNextNmi(false));
+    missing.selectMachine("next"sv);
+    auto &missingNext = static_cast<ZxNextMachine &>(missing.machine());
+    missingNext.nextReg().write(0x06, 0x08);
+    assert(!missing.canTriggerNextNmi(true));
+    assert(!missing.triggerNextNmi(true));
+    assert(missing.cpu().registers().PC == 0);
+
+    EmulatorConfig config;
+    config.machineId = "next"s;
+    config.romResolver = [](std::string_view name, std::size_t size) {
+        return std::vector<uint8_t>(size, name == "enNextMf.rom"sv ? 0xC9 : 0);
+    };
+    Emulator em(config);
     const auto &core = em;
-    assert(!core.canTriggerNextNmi(true));
-    assert(!core.canTriggerNextNmi(false));
-    em.selectMachine("next");
     auto &next = static_cast<ZxNextMachine &>(em.machine());
     auto &nr = next.nextReg();
     // Button enables and device decoders are independent, firmware-controlled gates.
@@ -240,6 +256,87 @@ void nmiAvailabilityTests()
     next.dma().reset();
     assert(core.canTriggerNextNmi(true));
     assert(core.canTriggerNextNmi(false));
+}
+
+void turboSoundTests()
+{
+    using namespace std::literals;
+    Emulator em;
+    em.selectMachine("next"sv);
+    auto &next = static_cast<ZxNextMachine &>(em.machine());
+    auto &nr = next.nextReg();
+    auto &io = em.ioBus();
+    auto &mixer = em.audioMixer();
+    assert(mixer.ayChipCount() == 3);
+    assert(em.clock().timings().baseClockHz == 3'500'000);
+    nr.write(0x08, 0x02);
+    for (uint8_t chip = 0; chip < 3; ++chip) {
+        io.write(0xC0FD, 0xFF - chip);
+        assert(mixer.activeAyChipIndex() == chip);
+        io.write(0xC0FD, 0);
+        io.write(0x80FD, 0x80 + chip);
+        assert(io.read(0xBFF5) == ((3 - chip) << 6));
+    }
+    io.write(0xFFFD, 7);
+    io.write(0xBFFD, 0x3E); // Enable tone A on the third PSG.
+    io.write(0xFFFD, 8);
+    io.write(0xBFFD, 0x0C);
+    nr.write(0x08, 0);
+    io.write(0xFFFD, 0xFF); // Disabling TurboSound freezes the selection.
+    assert(mixer.activeAyChipIndex() == 2);
+    em.runFrames(2);
+    assert(std::ranges::any_of(em.audioSamples(), [](int16_t sample) { return sample != 0; }));
+    nr.write(0x08, 0x02);
+    for (uint8_t chip = 0; chip < 3; ++chip) {
+        io.write(0xFFFD, 0xFF - chip);
+        io.write(0xFFFD, 0);
+        assert(io.read(0xFFFD) == 0x80 + chip);
+    }
+    io.write(0xFFFD, 7);
+    io.write(0xBFFD, 0x3F); // Constant output on PSG 2, voice A only.
+    io.write(0xFFFD, 8);
+    io.write(0xBFFD, 15);
+    em.runFrames(2);
+    const auto ayPcm = em.audioSamples();
+    assert(ayPcm[ayPcm.size() - 2] == 255 * 4);
+
+    io.write(0x00FE, 0x18);
+    em.runFrame();
+    const auto pcm = em.audioSamples();
+    // Fresh EAR/MIC output, allowing for the beeper buffer's DC leak.
+    assert(pcm[0] >= (512 + 128 + 255) * 4 - 4 && pcm[0] <= (512 + 128 + 255) * 4);
+}
+
+void ctcTimerTests()
+{
+    using namespace std::literals;
+    Emulator em;
+    em.selectMachine("next"sv);
+    auto &next = static_cast<ZxNextMachine &>(em.machine());
+    next.nextReg().write(0xC0, 1);
+    em.writeMemory(0x8006, { 0x00, 0xC1 }); // Hardware IM2 vector 3, CTC channel 0.
+    auto &regs = em.cpu().registers();
+    regs.PC = 0xC000;
+    regs.SP = 0xBFF0;
+    regs.I = 0x80;
+    regs.IM = 2;
+    regs.IFF1 = regs.IFF2 = 1;
+    em.ioBus().write(0x183B, 0x85); // Interrupt, timer, divide by 16, time constant follows.
+    em.ioBus().write(0x183B, 4);
+    assert(next.nextReg().read(0xC5) == 1);
+    em.cpu().stepInstruction(); // 32 master clocks at 3.5 MHz.
+    assert(em.ioBus().read(0x183B) == 2);
+    next.nextReg().write(0x07, 3); // The remaining 32 master clocks take 32 CPU cycles.
+    const auto snapshot = em.saveSnapshot();
+    Emulator restored;
+    restored.loadSnapshot(snapshot, ".szx"sv);
+    for (auto *machine : { &em, &restored }) {
+        for (int i = 0; i < 8; ++i)
+            machine->cpu().stepInstruction();
+        assert(machine->registers().PC == 0xC009);
+        machine->cpu().stepInstruction();
+        assert(machine->registers().PC == 0xC100);
+    }
 }
 
 void machineTests()
@@ -434,6 +531,8 @@ int main()
     uartTests();
     rtcTests();
     nmiAvailabilityTests();
+    turboSoundTests();
+    ctcTimerTests();
     machineTests();
     ioDispatchTests();
     engineTests();

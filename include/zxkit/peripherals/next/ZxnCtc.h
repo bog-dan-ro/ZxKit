@@ -44,7 +44,12 @@ public:
 
     void writeChannel(uint8_t idx, uint8_t val) noexcept;
 
-    void tickTstates(uint32_t tstates, Im2Controller &im2) noexcept;
+    uint8_t interruptMask() const noexcept;
+    void setInterruptMask(uint8_t mask) noexcept;
+
+    /// Time in 28 MHz clocks until the next timer expires, or zero if timers are idle.
+    uint32_t clocksUntilExpiry() const noexcept;
+    bool tickTstates(uint64_t tstates, Im2Controller &im2) noexcept;
 
     void saveState(StateWriter &w) const;
     void loadState(StateReader &r);

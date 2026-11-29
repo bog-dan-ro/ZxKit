@@ -48,6 +48,7 @@ namespace {
 constexpr std::size_t kMaxPooledFrames = 8;
 
 constexpr std::array kSnapshotExtensions{".sna"sv, ".z80"sv, ".szx"sv, ".nex"sv};
+constexpr std::size_t kMaxNextSnapshotState = 32 * 1024 * 1024;
 constexpr std::array kDiskExtensions{".dsk"sv, ".trd"sv, ".scl"sv, ".img"sv,
                                      ".mgt"sv, ".opd"sv, ".td0"sv};
 
@@ -204,6 +205,7 @@ void Emulator::installMachine(std::unique_ptr<MachineProfile> machine)
     m_clock.setTimings(machine->timings());
     m_clock.reset();
     m_contention.configure(machine->contentionPattern(), machine->timings());
+    m_audioMixer.setNextPcmLevels(machine->id() == "next"sv);
     m_audioMixer.configure(machine->timings().baseClockHz, m_config.audioSampleRate, machine->timings().tstatesPerFrame());
     m_audioMixer.reset();
     m_audioSamples = {};
@@ -941,7 +943,9 @@ void Emulator::endFrame()
 
     if (m_rewindEnabled) {
         auto &rewind = m_debugger.rewindBuffer();
-        rewind.pushSnapshot(serializeState(rewind.takeSpareBuffer()));
+        const auto *next = dynamic_cast<const ZxNextMachine *>(m_machine.get());
+        rewind.pushSnapshot(RewindBuffer::Snapshot{ serializeState(rewind.takeSpareBuffer(), false),
+                                                    next ? next->m_nexFile : nullptr });
     }
 
     if (m_rzx.isRecording()) {
@@ -1043,12 +1047,16 @@ void Emulator::rewind(std::size_t framesBack)
 {
     if (m_rzx.isPlaying() || m_rzx.isRecording() || m_rzx.isReviewing())
         throw FormatException("Use RZX seeking instead of debugger rewind during playback/recording");
-    deserializeState(m_debugger.rewindBuffer().popStepsBack(framesBack));
+    auto snapshot = m_debugger.rewindBuffer().popSnapshot(framesBack);
+    deserializeState(snapshot.state, std::move(snapshot.nexFile));
     refreshFrame();
 }
 
-std::vector<uint8_t> Emulator::serializeState(std::vector<uint8_t> buffer) const
+std::vector<uint8_t> Emulator::serializeState(std::vector<uint8_t> buffer, bool includeNexFile)
 {
+    auto *next = dynamic_cast<ZxNextMachine *>(m_machine.get());
+    if (next)
+        next->advanceCtc(m_context);
     StateWriter w(std::move(buffer), 65536);
     m_clock.saveState(w);
     m_cpu.saveState(w);
@@ -1073,10 +1081,17 @@ std::vector<uint8_t> Emulator::serializeState(std::vector<uint8_t> buffer) const
         w.write<uint32_t>(static_cast<uint32_t>(printer.size()));
         w.writeBytes(printer.data());
     }
+    if (next && next->m_nexFile) {
+        w.writeTag("NXFH"sv);
+        const auto fileSize = includeNexFile ? next->m_nexFile->size() : 0;
+        w.write<uint32_t>(static_cast<uint32_t>(sizeof(uint32_t) + fileSize));
+        next->saveNexFile(w, includeNexFile);
+    }
     return w.takeBuffer();
 }
 
-void Emulator::deserializeState(std::span<const uint8_t> bytes)
+void Emulator::deserializeState(std::span<const uint8_t> bytes,
+                                std::shared_ptr<const std::vector<uint8_t>> nexFile)
 {
     m_lastCompletedFrame = {};
     StateReader r(bytes);
@@ -1087,29 +1102,40 @@ void Emulator::deserializeState(std::span<const uint8_t> bytes)
     m_ula.loadState(r);
     m_audioMixer.loadState(r);
     m_machine->loadState(r, m_context, m_ula);
-    const bool next = m_machine->id() == "next"sv;
+    const bool isNext = m_machine->id() == "next"sv;
+    auto *next = dynamic_cast<ZxNextMachine *>(m_machine.get());
     Peripheral *nextPrinter = nullptr;
     for (auto &p : m_peripherals) {
-        if (next && p->id() == ZxPrinterPeripheral::kId)
+        if (isNext && p->id() == ZxPrinterPeripheral::kId)
             nextPrinter = p.get();
         else
             p->loadState(r);
     }
     m_mediaBootFrame = r.read<uint16_t>();
     m_mediaBoot48k = r.readBool();
-    if (next && !r.eof()) {
+    bool printerRestored = false;
+    bool nexFileRestored = false;
+    while (isNext && !r.eof()) {
         const auto tag = r.readSpan(4);
-        if (std::memcmp(tag.data(), "ZXPT", tag.size()) != 0)
-            throw FormatException("Invalid optional Next printer state"sv);
-        StateReader printer(r.readSpan(r.read<uint32_t>()));
-        if (nextPrinter) {
-            nextPrinter->loadState(printer);
-            if (!printer.eof())
-                throw FormatException("Trailing Next printer state data"sv);
+        StateReader chunk(r.readSpan(r.read<uint32_t>()));
+        if (std::ranges::equal(tag, "ZXPT"sv) && !printerRestored) {
+            if (nextPrinter) {
+                nextPrinter->loadState(chunk);
+                if (!chunk.eof())
+                    throw FormatException("Trailing Next printer state data"sv);
+            }
+            printerRestored = true;
+        } else if (next && std::ranges::equal(tag, "NXFH"sv) && !nexFileRestored) {
+            next->loadNexFile(m_context, chunk, std::move(nexFile));
+            nexFileRestored = true;
+        } else {
+            throw FormatException("Invalid optional Next state chunk"sv);
         }
-    } else if (nextPrinter) {
-        nextPrinter->reset(m_context, ResetKind::Soft);
     }
+    if (nextPrinter && !printerRestored)
+        nextPrinter->reset(m_context, ResetKind::Soft);
+    if (next && !nexFileRestored)
+        next->closeNexFile(m_context);
     if (!r.eof())
         throw FormatException("Trailing native state data"sv);
     // Rewind snapshots are taken at frame ends
@@ -1306,7 +1332,7 @@ void Emulator::loadSnapshot(std::span<const uint8_t> data, std::string_view exte
             if (std::memcmp(tag.data(), "ZKNX", 4)) continue;
             StateReader body(chunk);
             const auto version = body.read<uint32_t>();
-            if (version != 1 && version != 2)
+            if (version < 1 || version > 3)
                 throw FormatException("Unsupported ZxKit Next SZX state version"sv);
             const auto line = body.read<uint16_t>();
             const auto frameStarted = body.readBool(), lineStarted = body.readBool();
@@ -1323,7 +1349,8 @@ void Emulator::loadSnapshot(std::span<const uint8_t> data, std::string_view exte
             }
             if (attached != peripherals.end())
                 throw FormatException("Next SZX requires the same attached peripherals"sv);
-            const auto decoded = zlibDecompressBounded(body.readSpan(body.remaining()), 32 * 1024 * 1024);
+            const auto decoded =
+                    zlibDecompressBounded(body.readSpan(body.remaining()), kMaxNextSnapshotState);
             if (m_machine->id() != "next") selectMachine("next");
             m_mediaBootFrame = 0;
             if (line >= m_clock.timings().linesPerFrame) throw FormatException("Invalid Next SZX scanline");
@@ -1366,6 +1393,11 @@ void Emulator::loadSnapshot(std::span<const uint8_t> data, std::string_view exte
     else
         throw FormatException(std::format("Unsupported snapshot format '{}'", ext));
 
+    if (ext != ".nex"sv) {
+        if (auto *next = dynamic_cast<ZxNextMachine *>(m_machine.get()))
+            next->closeNexFile(m_context);
+    }
+
     if (!m_romBeforeSnapshot.empty() || m_snapshotInterface1 != SnapshotInterface1::None
         || !roms.machineRom.empty() || roms.interface1) {
         applySzxRoms(std::move(roms));
@@ -1400,15 +1432,22 @@ std::vector<uint8_t> Emulator::saveSnapshot(std::string_view extension)
     if (ext == ".szx" && m_machine->id() == "next") {
         auto base = SnapshotFormats::saveSzx(state);
         StateWriter body;
-        // Version 2 can carry the optional printer transport after the version 1 state.
-        body.write<uint32_t>(findPeripheral(ZxPrinterPeripheral::kId) ? 2 : 1);
+        // Version 2 adds the optional printer state, version 3 an open NEX file.
+        const auto *next = dynamic_cast<const ZxNextMachine *>(m_machine.get());
+        const uint32_t version = next && next->m_nexFile   ? 3
+                : findPeripheral(ZxPrinterPeripheral::kId) ? 2
+                                                           : 1;
+        body.write(version);
         body.write<uint16_t>(m_line);
         body.writeBool(m_frameStarted); body.writeBool(m_lineStarted);
         auto peripherals = nextSnapshotPeripherals(m_peripherals);
         body.write<uint32_t>(static_cast<uint32_t>(std::ranges::distance(peripherals)));
         for (const auto &p : peripherals)
             body.writeString(p->id());
-        body.writeBytes(zlibCompress(serializeState()));
+        const auto serialized = serializeState();
+        if (serialized.size() > kMaxNextSnapshotState)
+            throw FormatException("Next state is too large to save as SZX"sv);
+        body.writeBytes(zlibCompress(serialized));
         StateWriter out;
         out.writeBytes(base); out.writeTag("ZKNX");
         out.write<uint32_t>(static_cast<uint32_t>(body.size())); out.writeBytes(body.data());
