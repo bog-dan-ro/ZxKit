@@ -22,12 +22,16 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 
 namespace zxkit {
+
+using namespace std::literals;
 
 void DiskImage::clear()
 {
     m_sectors.clear();
+    m_rawGeometry.reset();
     m_modified = false;
     m_writeProtected = false;
 }
@@ -107,6 +111,96 @@ void DiskImage::loadFromBytes(std::span<const uint8_t> raw, std::string_view ext
     } else {
         loadRawGeometry(raw, 80, 2, 10, 512, 1);  // +D / Opus .mgt
     }
+}
+
+std::optional<std::vector<uint8_t>> DiskImage::encodeRaw() const
+{
+    if (!m_rawGeometry)
+        return std::nullopt;
+    const auto [tracks, sides, sectors, sectorSize, firstId] = *m_rawGeometry;
+    const auto count = std::size_t(tracks) * sides * sectors;
+    if (m_sectors.size() != count)
+        return std::nullopt;
+
+    std::vector<uint8_t> bytes(count * sectorSize);
+    std::vector<bool> seen(count);
+    for (const auto &sector : m_sectors) {
+        const int number = int(sector.sectorId) - firstId;
+        if (sector.physTrack >= tracks || sector.physSide >= sides || number < 0
+            || number >= sectors || sector.track != sector.physTrack
+            || sector.side != sector.physSide || !sector.mfm || sector.st1 || sector.st2
+            || sector.data.size() != sectorSize || sector.sizeCode > 7
+            || (128u << sector.sizeCode) != sectorSize) {
+            return std::nullopt;
+        }
+        const auto index =
+                (std::size_t(sector.physTrack) * sides + sector.physSide) * sectors + number;
+        if (seen[index])
+            return std::nullopt;
+        seen[index] = true;
+        std::ranges::copy(sector.data, bytes.data() + index * sectorSize);
+    }
+    return bytes;
+}
+
+std::vector<uint8_t> DiskImage::encodeExtendedDsk() const
+{
+    unsigned tracks = 0;
+    unsigned sides = 0;
+    for (const auto &sector : m_sectors) {
+        tracks = std::max(tracks, unsigned(sector.physTrack) + 1);
+        sides = std::max(sides, unsigned(sector.physSide) + 1);
+    }
+    if (tracks * sides == 0 || tracks * sides > 204)
+        throw FormatException("Floppy geometry cannot be represented in EDSK"sv);
+
+    std::vector<uint8_t> bytes(256);
+    std::ranges::copy("EXTENDED CPC DSK File\r\nDisk-Info\r\n"sv, bytes.begin());
+    std::ranges::copy("ZxKit"sv, bytes.begin() + 0x22);
+    bytes[0x30] = static_cast<uint8_t>(tracks);
+    bytes[0x31] = static_cast<uint8_t>(sides);
+    for (uint8_t track = 0; track < tracks; ++track) {
+        for (uint8_t side = 0; side < sides; ++side) {
+            const auto sectors = trackSectors(track, side);
+            if (sectors.empty())
+                continue;
+            if (sectors.size() > 29)
+                throw FormatException("Too many sectors on an EDSK track"sv);
+
+            const auto mfm = sectors.front().get().mfm;
+            std::vector<uint8_t> record(256);
+            std::ranges::copy("Track-Info\r\n"sv, record.begin());
+            record[0x10] = track;
+            record[0x11] = side;
+            record[0x13] = mfm ? 2 : 1;
+            record[0x14] = sectors.front().get().sizeCode;
+            record[0x15] = static_cast<uint8_t>(sectors.size());
+            record[0x16] = 0x4E;
+            record[0x17] = 0xE5;
+            std::size_t offset = 0x18;
+            for (const Sector &sector : sectors) {
+                if (sector.mfm != mfm || sector.data.size() > 0xFFFF)
+                    throw FormatException("Sector layout cannot be represented in EDSK"sv);
+                record[offset] = sector.track;
+                record[offset + 1] = sector.side;
+                record[offset + 2] = sector.sectorId;
+                record[offset + 3] = sector.sizeCode;
+                record[offset + 4] = sector.st1;
+                record[offset + 5] = sector.st2;
+                record[offset + 6] = static_cast<uint8_t>(sector.data.size());
+                record[offset + 7] = static_cast<uint8_t>(sector.data.size() >> 8);
+                offset += 8;
+                record.insert(record.end(), sector.data.begin(), sector.data.end());
+            }
+            record.resize((record.size() + 255) & ~std::size_t(255));
+            if (record.size() / 256 > 255)
+                throw FormatException("EDSK track is too large"sv);
+            bytes[0x34 + std::size_t(track) * sides + side] =
+                    static_cast<uint8_t>(record.size() / 256);
+            bytes.insert(bytes.end(), record.begin(), record.end());
+        }
+    }
+    return bytes;
 }
 
 OptionalRef<DiskImage::Sector> DiskImage::findSector(uint8_t track, uint8_t side, uint8_t sectorId) noexcept
@@ -213,6 +307,8 @@ void DiskImage::setWriteProtected(bool wp) noexcept
 void DiskImage::loadRawGeometry(std::span<const uint8_t> raw, uint8_t tracks, uint8_t sides, uint8_t spt, uint16_t secSize, uint8_t firstId)
 {
     formatBlank(tracks, sides, spt, secSize, firstId);
+    if (raw.size() == std::size_t(tracks) * sides * spt * secSize)
+        m_rawGeometry = { tracks, sides, spt, secSize, firstId };
     std::size_t offset = 0;
     for (auto &sec : m_sectors) {
         if (offset >= raw.size())

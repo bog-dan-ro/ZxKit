@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -53,6 +54,11 @@ public:
     void formatBlank(uint8_t tracks = 80, uint8_t sides = 2, uint8_t sectorsPerTrack = 9,
                      uint16_t sectorSize = 512, uint8_t firstId = 1);
     void loadFromBytes(std::span<const uint8_t> raw, std::string_view ext = ".dsk");
+
+    /// Encode using the original raw geometry, if this disk still fits it.
+    std::optional<std::vector<uint8_t>> encodeRaw() const;
+    /// Encode the current sector layout, including IDs, status and weak copies.
+    std::vector<uint8_t> encodeExtendedDsk() const;
 
     /// Finds sector `sectorId` (R) on physical track `track`, side `side`.
     OptionalRef<Sector> findSector(uint8_t track, uint8_t side, uint8_t sectorId) noexcept;
@@ -88,6 +94,15 @@ public:
     }
 
 private:
+    struct RawGeometry
+    {
+        uint8_t tracks;
+        uint8_t sides;
+        uint8_t sectors;
+        uint16_t sectorSize;
+        uint8_t firstId;
+    };
+
     void loadRawGeometry(std::span<const uint8_t> raw, uint8_t tracks, uint8_t sides, uint8_t spt,
                          uint16_t secSize, uint8_t firstId);
     void parseScl(std::span<const uint8_t> raw);
@@ -95,6 +110,7 @@ private:
     void parseTeledisk(std::span<const uint8_t> raw);
 
     std::vector<Sector> m_sectors;
+    std::optional<RawGeometry> m_rawGeometry;
     bool m_modified = false;
     bool m_writeProtected = false;
     uint64_t m_accesses = 0;

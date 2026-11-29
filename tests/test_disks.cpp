@@ -26,6 +26,7 @@
 #include <vector>
 
 using namespace zxkit;
+using namespace std::literals;
 
 namespace {
 
@@ -377,6 +378,42 @@ void testTrDosImages()
     assert(single.findSector(1, 0, 2)->get().data[0] == 0x77);
 }
 
+void testExportMountedDisk()
+{
+    std::vector<uint8_t> original(737280, 0xE5);
+    DiskImage mounted;
+    mounted.loadFromBytes(original, ".img"sv);
+    assert(mounted.encodeRaw() == original);
+
+    auto &directory = mounted.findSector(2, 0, 3)->get();
+    directory.data[0] = 0;
+    const auto written = mounted.encodeRaw();
+    assert(written && written->size() == original.size());
+    constexpr std::size_t offset = ((2 * 2) * 9 + 2) * 512;
+    original[offset] = 0;
+    assert(*written == original);
+
+    directory.st2 = 0x40;
+    directory.data.resize(1024, 0x32);
+    assert(!mounted.encodeRaw());
+    mounted.replaceTrack(0, 0, {});
+    auto track = DiskImage::Sector{ .track = 0,
+                                    .side = 1,
+                                    .sectorId = 7,
+                                    .sizeCode = 1,
+                                    .mfm = false,
+                                    .data = std::vector<uint8_t>(256, 0x7A) };
+    mounted.replaceTrack(0, 1, { std::move(track) });
+
+    DiskImage reopened;
+    reopened.loadFromBytes(mounted.encodeExtendedDsk(), ".dsk"sv);
+    assert(reopened.trackSectors(0, 0).empty());
+    assert(!reopened.findSector(0, 1, 7)->get().mfm);
+    const auto &saved = reopened.findSector(2, 0, 3)->get();
+    assert(saved.st2 == 0x40 && saved.data.size() == 1024);
+    assert(saved.data[0] == 0 && saved.data[512] == 0x32);
+}
+
 } // namespace
 
 int main()
@@ -386,6 +423,7 @@ int main()
     testBeta128Paging();
     testPentagonBeta();
     testTrDosImages();
+    testExportMountedDisk();
     std::println("test_disks: all tests passed");
     return EXIT_SUCCESS;
 }

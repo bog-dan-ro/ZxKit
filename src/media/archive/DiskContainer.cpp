@@ -415,46 +415,8 @@ Bytes DiskContainer::encode(std::string_view extension) const
         out.push_back(255);
         return out;
     }
-    if (target == ".dsk"sv || target == ".edsk"sv) {
-        Bytes out(256);
-        textAt(out, 0, "EXTENDED CPC DSK File\r\nDisk-Info\r\n"sv);
-        textAt(out, 0x22, "ZxKit"sv);
-        require(unsigned(disk.trackCount()) * disk.sideCount() <= 204,
-                "Too many tracks for EDSK"sv);
-        out[0x30] = disk.trackCount();
-        out[0x31] = disk.sideCount();
-        for (unsigned t = 0; t < disk.trackCount(); ++t)
-            for (unsigned h = 0; h < disk.sideCount(); ++h) {
-                auto sectors = disk.trackSectors(t, h);
-                require(sectors.size() <= 29, "Too many EDSK sectors"sv);
-                Bytes track(256);
-                textAt(track, 0, "Track-Info\r\n"sv);
-                track[0x10] = t;
-                track[0x11] = h;
-                track[0x14] = p.sectorSize == 256 ? 1 : 2;
-                track[0x15] = uint8_t(sectors.size());
-                track[0x16] = 0x4E;
-                track[0x17] = 0xE5;
-                std::size_t n = 0;
-                for (auto &ref : sectors) {
-                    auto &s = ref.get();
-                    auto offset = 0x18 + n++ * 8;
-                    track[offset] = s.track;
-                    track[offset + 1] = s.side;
-                    track[offset + 2] = s.sectorId;
-                    track[offset + 3] = s.sizeCode;
-                    track[offset + 4] = s.st1;
-                    track[offset + 5] = s.st2;
-                    setWord(track, offset + 6, s.data.size());
-                    append(track, s.data);
-                }
-                track.resize((track.size() + 255) & ~std::size_t(255));
-                require(track.size() / 256 <= 255, "EDSK track too large"sv);
-                out[0x34 + t * disk.sideCount() + h] = uint8_t(track.size() / 256);
-                append(out, track);
-            }
-        return out;
-    }
+    if (target == ".dsk"sv || target == ".edsk"sv)
+        return disk.encodeExtendedDsk();
     require(target == ".img"sv || target == ".raw"sv || target == ".trd"sv || target == ".mgt"sv
                     || target == ".opd"sv || target == ".d40"sv || target == ".d80"sv
                     || target == ".cqm"sv,

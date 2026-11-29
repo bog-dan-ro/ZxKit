@@ -286,6 +286,9 @@ void Engine::run()
         try {
             for (;;) {
                 auto emulator = m_emulator.writeLock();
+                // A host that pauses and takes the lock can now inspect stable guest state.
+                if (m_state.load(std::memory_order_acquire) & (kPaused | kStop))
+                    break;
                 const RunStatus status = emulator->runScanline();
                 pause = emulator->takePauseEvent();
                 if (status == RunStatus::FrameDone) {
@@ -299,7 +302,7 @@ void Engine::run()
                     activity = emulator->mediaActivity();
                     break;
                 }
-                if (pause || (m_state.load(std::memory_order_relaxed) & kStop))
+                if (pause)
                     break;
             }
         } catch (const std::exception &e) {
