@@ -1,3 +1,14 @@
+zxkit (1.0.0-6) UNRELEASED; urgency=medium
+
+  * Fix CoBra DEVIL floppy game loading
+  * Recover Z80 snapshots with invalid frame timing
+  * Make AI disclosure a bit less scarry
+  * Fix ZX Spectrum Next game and app compatibility
+  * Add the zx-ui SDL frontend
+  * Add mounted floppy image export
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 30 Nov 2026 10:25:58 +0200
+
 zxkit (1.0.0-5) unstable; urgency=medium
 
   * Expand zx-mcp with screen text extraction and emulator controls.
