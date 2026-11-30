@@ -262,8 +262,9 @@ on its own and appended to the system file. CTest reports it as skipped when MC
 
 ## Debian packages
 
-`debian/` builds three packages: `libzxkit-dev`, `zxkit-tools` (`zxmedia`) and
-`zxkit-mc`. The Midnight Commander files are in their own package, which depends
+`debian/` builds `libzxkit-dev`, `zxkit-tools` (`zxmedia` and `zx-mcp`) and
+`zxkit-mc`. The offline build uses the installed `libsafecpp-dev` and
+`libmcppp-dev` packages. The Midnight Commander files are in their own package, which depends
 on `mc (>= 3:4.8.29)` because older MC (Debian bookworm has 4.8.28) cannot read the
 4.0 format and `zxkit-tools` should not pull in MC. `zxkit-mc` follows Debian's MC
 layout:

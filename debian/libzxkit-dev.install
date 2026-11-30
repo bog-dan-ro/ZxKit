@@ -1,5 +1,6 @@
-usr/include
-usr/lib/*/lib*.a
-usr/lib/*/cmake
+usr/include/zxkit
+usr/lib/*/libzxkit.a
+usr/lib/*/libzxkit_video_filters.a
+usr/lib/*/cmake/zxkit
 usr/share/zxkit/video-filters
 usr/share/zxkit/licenses

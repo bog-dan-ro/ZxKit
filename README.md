@@ -171,9 +171,9 @@ see the fixture READMEs and [ROM notice](tests/fixtures/roms/README.copyright).
 
 ### Debian packages
 
-Install `build-essential`, `debhelper`, `cmake`, and `zlib1g-dev`, then run
-`dpkg-buildpackage -us -uc -b` from the source tree. The build runs the test
-suite and produces `libzxkit-dev` and `zxkit-tools` packages in the parent
-directory. Debian builds use the included SafeCpp 1.0 source and do not fetch
-it from the network. The development package includes SafeCpp's public header
-and CMake configuration.
+Install the build dependencies, including `libsafecpp-dev` and
+`libmcppp-dev`, then run `dpkg-buildpackage -us -uc -b` from the source tree.
+The offline build runs the test suite and writes `libzxkit-dev`,
+`zxkit-tools` and `zxkit-mc` to the parent directory. `libzxkit-dev` depends
+on the standalone SafeCpp package for its public headers and CMake target.
+[Build dependencies](debian/control)

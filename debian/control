@@ -4,11 +4,13 @@ Priority: optional
 Maintainer: ZxKit maintainers <bogdan@kde.org>
 Build-Depends: debhelper-compat (= 13),
  cmake (>= 3.30),
- g++ (>= 16.2),
+ g++ (>= 4:16.2),
  libboost1.92-dev,
  libboost-context1.92-dev,
  libboost-date-time1.92-dev,
  libboost-json1.92-dev,
+ libmcppp-dev (>= 0.1.0),
+ libsafecpp-dev (>= 1.0.0+git20261123.75faca4),
  libssl-dev (>= 3),
  zlib1g-dev,
  python3 <!nocheck>,
@@ -21,10 +23,10 @@ Rules-Requires-Root: no
 Package: libzxkit-dev
 Section: libdevel
 Architecture: any
-Depends: ${misc:Depends}, zlib1g-dev
+Depends: ${misc:Depends}, libsafecpp-dev (>= 1.0.0+git20261123.75faca4), zlib1g-dev
 Description: ZX Spectrum emulation library development files
  C++23 library for emulating Z80-based Spectrum machines. Includes static
- libraries, public headers, CMake package files and the bundled SafeCpp headers.
+ libraries, public headers and CMake package files.
 
 Package: zxkit-tools
 Section: utils

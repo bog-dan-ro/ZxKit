@@ -2,11 +2,17 @@ cmake_minimum_required(VERSION 3.30)
 
 find_package(Boost 1.92 REQUIRED COMPONENTS json beast asio)
 find_package(OpenSSL 3 REQUIRED)
-include(FetchContent)
-FetchContent_Declare(MCPpp
-    GIT_REPOSITORY https://github.com/bog-dan-ro/MCPpp.git
-    GIT_TAG master)
-FetchContent_MakeAvailable(MCPpp)
+if(NOT TARGET mcp::mcpp)
+    if(ZXKIT_USE_SYSTEM_DEPS)
+        find_package(MCPpp 0.1 REQUIRED CONFIG COMPONENTS core)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(MCPpp
+            GIT_REPOSITORY https://github.com/bog-dan-ro/MCPpp.git
+            GIT_TAG 164a284ed5d77c9c4144791aa52e6c174c98ecb8)
+        FetchContent_MakeAvailable(MCPpp)
+    endif()
+endif()
 
 add_executable(zx-mcp
     main.cpp
