@@ -474,6 +474,42 @@ void testRomTrap()
     emulator.stepInstruction();
     assert(!(emulator.registers().F() & Z80Flags::C));
     assert(emulator.readMemory(0xB000, 1)[0] == 0);
+
+    // A verified trailing zero can be skipped when another ROM block follows.
+    const uint8_t checksum = 0xFF ^ 1 ^ 2 ^ 3;
+    const struct
+    {
+        uint8_t parity;
+        uint8_t padding;
+        bool nextRomBlock;
+        bool trapped;
+    } paddingCases[] = {
+        { checksum, 0, true, true },
+        { checksum, 1, true, false },
+        { static_cast<uint8_t>(checksum ^ 1), 0, true, false },
+        { checksum, 0, false, false },
+    };
+    for (const auto &test : paddingCases) {
+        Tzx tape;
+        tape.standard({ 0xFF, 1, 2, 3, test.parity, test.padding }, 1000);
+        if (test.nextRomBlock)
+            tape.standard({ 0xFF, 4, 0xFF ^ 4 }, 1000);
+        emulator.loadTape(tape.data(), ".tzx");
+        regs.AF_ = 0xFF01;
+        regs.IX = 0xB000;
+        emulator.setRegisters(regs);
+        emulator.stepInstruction();
+
+        if (test.trapped) {
+            assert(emulator.registers().PC == 0x9000);
+            assert(emulator.registers().F() & Z80Flags::C);
+            assert(emulator.readMemory(0xB000, 3) == (std::vector<uint8_t>{ 1, 2, 3 }));
+            assert(emulator.tapeDeck().currentBlockIndex() == 1);
+        } else {
+            assert(emulator.tapeDeck().isPlaying());
+            assert(emulator.tapeDeck().currentBlockIndex() == 0);
+        }
+    }
 }
 
 // ── Media activity ────────────────────────────────────────────────────────

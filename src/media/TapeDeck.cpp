@@ -762,21 +762,30 @@ bool TapeDeck::handleRomTrap(MachineContext &ctx, bool isLoad)
 
     const std::size_t index = m_cursor.blockIndex();
     const TapeBlock &block = m_blocks[index];
-    const std::size_t length = block.data.size();
-
-    // Custom blocks, and blocks the ROM would read partially, play in real time
+    // Custom blocks, and blocks the ROM would read partially, play in real time.
     std::size_t nextIndex = index + 1;
     while (nextIndex < m_blocks.size() && m_blocks[nextIndex].isMetadata())
         ++nextIndex;
     const bool nextIsRom = nextIndex < m_blocks.size() && m_blocks[nextIndex].isRomBlock();
     const std::size_t wanted = std::size_t{regs.DE} + 2;
-    if (!block.isRomBlock() || !m_cursor.atBlockStart() || length > wanted || (length < wanted && !nextIsRom)) {
+    const bool atRomBlockStart = block.isRomBlock() && m_cursor.atBlockStart();
+    std::size_t length = block.data.size();
+    // Some dumps append a zero byte after the ROM checksum. Only discard it when
+    // the requested prefix checks out and another ROM block follows.
+    if (atRomBlockStart && nextIsRom && length == wanted + 1 && block.data.back() == 0) {
+        uint8_t checksum = 0;
+        for (const uint8_t byte : std::span(block.data).first(wanted))
+            checksum ^= byte;
+        if (checksum == 0)
+            length = wanted;
+    }
+    if (!atRomBlockStart || length > wanted || (length < wanted && !nextIsRom)) {
         play(true);
         return false;
     }
 
     // What LD-BYTES leaves in the registers (after FUSE's tape_trap_load_block)
-    const std::span<const uint8_t> payload = std::span(block.data).subspan(1);
+    const std::span<const uint8_t> payload = std::span(block.data).subspan(1, length - 1);
     const bool verify = (regs.AF_ & Z80Flags::C) == 0;
     const uint8_t requestedFlag = static_cast<uint8_t>(regs.AF_ >> 8);
     std::size_t toRead = std::min<std::size_t>(payload.size(), regs.DE);
