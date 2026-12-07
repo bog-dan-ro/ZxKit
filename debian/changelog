@@ -1,8 +1,9 @@
-zxkit (1.0.0-7) UNRELEASED; urgency=medium
+zxkit (1.0.0-7) unstable; urgency=medium
 
   * Use the separately packaged SafeCpp and MCP++ development libraries.
+  * Fixed loaders
 
- -- BogDan Vatra <bogdan@kde.org>  Mon, 30 Nov 2026 12:54:00 +0200
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 07 Dec 2026 08:20:37 +0200
 
 zxkit (1.0.0-6) UNRELEASED; urgency=medium
 
